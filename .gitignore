@@ -1,0 +1,7 @@
+/target/
+logs/
+*.log
+/legacy/bin/
+/legacy/obj/
+/legacy/packages/
+/legacy/.nuget/
