@@ -59,8 +59,18 @@ impl Connection {
             Writer::Serial(port) => {
                 // flush(FlushFileBuffers)는 상대 장치의 실제 전송 완료를 기다리므로 호출하지 않는다.
                 // 레거시(C# SerialPort.Write)와 동일하게 드라이버 버퍼에 넣는 것으로 충분하다.
-                port.write_all(bytes)
-                    .map_err(|e| format!("시리얼 전송 실패: {e}"))?;
+                let mut offset = 0;
+                while offset < bytes.len() {
+                    match port.write(&bytes[offset..]) {
+                        Ok(0) => {
+                            return Err(
+                                "시리얼 전송 타임아웃: 데이터가 전송되지 않았습니다.".to_string()
+                            );
+                        }
+                        Ok(n) => offset += n,
+                        Err(e) => return Err(format!("시리얼 전송 실패: {e}")),
+                    }
+                }
                 Ok(())
             }
             Writer::Tcp(stream) => {
@@ -154,14 +164,16 @@ pub fn open_serial(
         _ => serialport::DataBits::Eight,
     };
 
-    let port = serialport::new(port_name, baud_rate)
+    let builder = serialport::new(port_name, baud_rate)
         .data_bits(data_bits_value)
         .parity(parity_value)
         .stop_bits(stop_value)
-        // 타임아웃은 읽기/쓰기에 함께 적용되므로 레거시(500ms)와 동일하게 맞춘다.
-        .timeout(Duration::from_millis(500))
-        .open()
+        // 비Windows에서는 읽기/쓰기 공통 타임아웃으로 사용한다 (레거시 500ms).
+        .timeout(Duration::from_millis(500));
+    let port = builder
+        .open_native()
         .map_err(|e| format!("시리얼 포트 열기 실패 ({port_name}): {e}"))?;
+    apply_platform_timeouts(&port)?;
 
     let mut rx_port = port
         .try_clone()
@@ -196,8 +208,49 @@ pub fn open_serial(
     Ok(Connection {
         stop,
         thread: Some(thread),
-        writer: Writer::Serial(port),
+        writer: Writer::Serial(Box::new(port)),
     })
+}
+
+/// Windows는 같은 파일 객체의 동기 읽기/쓰기를 직렬화하므로, 읽기 타임아웃을 짧게 두어
+/// 대기 중인 ReadFile이 송신(WriteFile)을 막지 않게 한다. 쓰기 타임아웃은 500ms 유지.
+#[cfg(windows)]
+fn apply_platform_timeouts(port: &serialport::COMPort) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct CommTimeouts {
+        read_interval_timeout: u32,
+        read_total_timeout_multiplier: u32,
+        read_total_timeout_constant: u32,
+        write_total_timeout_multiplier: u32,
+        write_total_timeout_constant: u32,
+    }
+    unsafe extern "system" {
+        fn SetCommTimeouts(handle: *mut core::ffi::c_void, timeouts: *const CommTimeouts) -> i32;
+    }
+
+    let timeouts = CommTimeouts {
+        read_interval_timeout: u32::MAX,
+        read_total_timeout_multiplier: u32::MAX,
+        read_total_timeout_constant: 2,
+        write_total_timeout_multiplier: 0,
+        write_total_timeout_constant: 500,
+    };
+    let ok = unsafe { SetCommTimeouts(port.as_raw_handle(), &timeouts) };
+    if ok == 0 {
+        return Err(format!(
+            "시리얼 타임아웃 설정 실패: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// 비Windows는 읽기/쓰기가 서로를 막지 않으므로 공통 타임아웃(500ms)을 그대로 쓴다.
+#[cfg(not(windows))]
+fn apply_platform_timeouts(_port: &impl serialport::SerialPort) -> Result<(), String> {
+    Ok(())
 }
 
 /// TCP 클라이언트로 접속한다.
