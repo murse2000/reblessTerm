@@ -1,7 +1,8 @@
 //! Serial/TCP/UDP 전송 계층 (기존 C# ITransport 구현부 이식)
 //!
 //! 수신은 전용 스레드에서 수행하고 `TransportEvent` 채널로 GUI에 전달한다.
-//! 송신은 연결 핸들을 GUI 스레드가 직접 사용한다.
+//! 시리얼 송신은 송신 큐에 넣고 즉시 성공 처리하며, 전용 스레드가 실제 포트 쓰기를 맡는다.
+//! TCP/UDP 송신은 연결 핸들을 GUI 스레드가 직접 사용한다.
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
@@ -38,7 +39,8 @@ struct ServerShared {
 }
 
 enum Writer {
-    Serial(Box<dyn SerialPort>),
+    /// 시리얼: 송신 큐 (전용 스레드가 실제 포트 쓰기를 수행)
+    Serial(mpsc::Sender<Vec<u8>>),
     Tcp(TcpStream),
     /// TCP 서버: 수락된 클라이언트 스트림과 중지 플래그를 공유한다.
     TcpServer(Arc<Mutex<ServerShared>>),
@@ -49,6 +51,8 @@ enum Writer {
 pub struct Connection {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// 시리얼 송신 스레드 (TCP/UDP는 없음)
+    writer_thread: Option<std::thread::JoinHandle<()>>,
     writer: Writer,
 }
 
@@ -56,21 +60,12 @@ impl Connection {
     /// 데이터를 전송한다.
     pub fn send(&mut self, bytes: &[u8]) -> Result<(), String> {
         match &mut self.writer {
-            Writer::Serial(port) => {
-                // flush(FlushFileBuffers)는 상대 장치의 실제 전송 완료를 기다리므로 호출하지 않는다.
-                // 레거시(C# SerialPort.Write)와 동일하게 드라이버 버퍼에 넣는 것으로 충분하다.
-                let mut offset = 0;
-                while offset < bytes.len() {
-                    match port.write(&bytes[offset..]) {
-                        Ok(0) => {
-                            return Err(
-                                "시리얼 전송 타임아웃: 데이터가 전송되지 않았습니다.".to_string()
-                            );
-                        }
-                        Ok(n) => offset += n,
-                        Err(e) => return Err(format!("시리얼 전송 실패: {e}")),
-                    }
-                }
+            Writer::Serial(queue) => {
+                // 수신 측 상태와 무관하게 송신은 큐에 넣고 즉시 성공 처리한다.
+                // 실제 포트 쓰기는 송신 스레드가 맡는다.
+                queue
+                    .send(bytes.to_vec())
+                    .map_err(|_| "시리얼 송신 스레드가 종료되었습니다.".to_string())?;
                 Ok(())
             }
             Writer::Tcp(stream) => {
@@ -121,6 +116,9 @@ impl Connection {
         };
         let _ = shutdown_result;
         if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(thread) = self.writer_thread.take() {
             let _ = thread.join();
         }
     }
@@ -201,6 +199,29 @@ pub fn open_serial(
         }
     });
 
+    // 송신 스레드: 큐에 쌓인 데이터를 포트로 내보낸다.
+    // 쓰기가 실패(타임아웃 등)하면 잠시 후 재시도하며, 수신 측이 받을 수 있게 되면 전달된다.
+    let (write_tx, write_rx) = mpsc::channel::<Vec<u8>>();
+    let writer_stop = stop.clone();
+    let writer_thread = std::thread::spawn(move || {
+        let mut tx_port = port;
+        while !writer_stop.load(Ordering::SeqCst) {
+            let data = match write_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(data) => data,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            let mut offset = 0;
+            while offset < data.len() && !writer_stop.load(Ordering::SeqCst) {
+                match tx_port.write(&data[offset..]) {
+                    Ok(0) => std::thread::sleep(Duration::from_millis(5)),
+                    Ok(n) => offset += n,
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        }
+    });
+
     let _ = tx.send(TransportEvent::Status(format!(
         "Serial opened: {port_name}"
     )));
@@ -208,7 +229,8 @@ pub fn open_serial(
     Ok(Connection {
         stop,
         thread: Some(thread),
-        writer: Writer::Serial(Box::new(port)),
+        writer_thread: Some(writer_thread),
+        writer: Writer::Serial(write_tx),
     })
 }
 
@@ -302,6 +324,7 @@ pub fn open_tcp_client(
     Ok(Connection {
         stop,
         thread: Some(thread),
+        writer_thread: None,
         writer: Writer::Tcp(stream),
     })
 }
@@ -436,6 +459,7 @@ pub fn open_tcp_server(
     Ok(Connection {
         stop,
         thread: Some(thread),
+        writer_thread: None,
         writer: Writer::TcpServer(shared),
     })
 }
@@ -504,6 +528,7 @@ pub fn open_udp(
     Ok(Connection {
         stop,
         thread: Some(thread),
+        writer_thread: None,
         writer: Writer::Udp(socket, remote),
     })
 }
