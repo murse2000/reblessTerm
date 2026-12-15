@@ -2239,6 +2239,19 @@ fn indicator(ui: &mut Ui, label: &str, active_color: Color32, active: bool) {
         });
 }
 
+/// 창 아이콘 (assets/icon.png 로드)
+fn load_window_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../assets/icon.png");
+    let image = image::load_from_memory(bytes).ok()?;
+    let image = image.to_rgba8();
+    let (width, height) = image.dimensions();
+    Some(egui::IconData {
+        rgba: image.into_raw(),
+        width,
+        height,
+    })
+}
+
 fn main() -> eframe::Result<()> {
     // MCP 서버용 tokio 런타임 (앱 수명 동안 유지)
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -2247,11 +2260,15 @@ fn main() -> eframe::Result<()> {
         .expect("tokio 런타임을 만들 수 없습니다.");
     let tokio_handle = runtime.handle().clone();
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("reblessTerm")
+        .with_inner_size([1280.0, 760.0])
+        .with_min_inner_size([960.0, 620.0]);
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("reblessTerm")
-            .with_inner_size([1280.0, 760.0])
-            .with_min_inner_size([960.0, 620.0]),
+        viewport,
         ..Default::default()
     };
     let result = eframe::run_native(

@@ -57,8 +57,10 @@ impl Connection {
     pub fn send(&mut self, bytes: &[u8]) -> Result<(), String> {
         match &mut self.writer {
             Writer::Serial(port) => {
-                port.write_all(bytes).map_err(|e| e.to_string())?;
-                port.flush().map_err(|e| e.to_string())?;
+                // flush(FlushFileBuffers)는 상대 장치의 실제 전송 완료를 기다리므로 호출하지 않는다.
+                // 레거시(C# SerialPort.Write)와 동일하게 드라이버 버퍼에 넣는 것으로 충분하다.
+                port.write_all(bytes)
+                    .map_err(|e| format!("시리얼 전송 실패: {e}"))?;
                 Ok(())
             }
             Writer::Tcp(stream) => {
@@ -156,7 +158,8 @@ pub fn open_serial(
         .data_bits(data_bits_value)
         .parity(parity_value)
         .stop_bits(stop_value)
-        .timeout(Duration::from_millis(200))
+        // 타임아웃은 읽기/쓰기에 함께 적용되므로 레거시(500ms)와 동일하게 맞춘다.
+        .timeout(Duration::from_millis(500))
         .open()
         .map_err(|e| format!("시리얼 포트 열기 실패 ({port_name}): {e}"))?;
 
